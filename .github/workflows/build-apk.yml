@@ -1,4 +1,3 @@
-
 name: ABIT FF GLORY BOT APK Builder
 
 on:
@@ -13,12 +12,11 @@ permissions:
 
 jobs:
   build:
-    name: Build Android APK
     runs-on: ubuntu-latest
     timeout-minutes: 45
 
     steps:
-      - name: Checkout Repository
+      - name: Checkout
         uses: actions/checkout@v4
 
       - name: Setup Java
@@ -27,97 +25,71 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Locate and Extract ZIP
+      - name: Extract ZIP
         shell: bash
         run: |
-          set -e
+          set -euo pipefail
           mkdir -p extracted
-
-          ZIP_FILE=$(find . -maxdepth 3 -type f -iname "*.zip" | head -n 1)
-
-          if [ -z "$ZIP_FILE" ]; then
-            echo "ERROR: Repository mein ZIP file nahi mili."
-            exit 1
-          fi
-
-          echo "Extracting: $ZIP_FILE"
+          ZIP_FILE="$(find . -maxdepth 3 -type f -iname '*.zip' | head -n 1)"
+          test -n "$ZIP_FILE" || { echo "ZIP NOT FOUND"; exit 1; }
           unzip -o "$ZIP_FILE" -d extracted
 
-          echo "ZIP extraction complete."
-          find extracted -maxdepth 3 -type f | head -80
-
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install Android SDK Packages
+      - name: Configure Android SDK
+        shell: bash
         run: |
-          sdkmanager --install \
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          test -d "$SDK" || { echo "ANDROID SDK NOT FOUND"; exit 1; }
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          echo "$SDK/cmdline-tools/16.0/bin" >> "$GITHUB_PATH"
+          echo "$SDK/platform-tools" >> "$GITHUB_PATH"
+
+      - name: Install SDK Packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDKMANAGER="$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager | sort -V | tail -n 1)"
+          test -n "$SDKMANAGER" || { echo "SDKMANAGER NOT FOUND"; exit 1; }
+          yes | "$SDKMANAGER" --licenses || true
+          "$SDKMANAGER" --install \
             "platform-tools" \
             "platforms;android-35" \
             "build-tools;35.0.0"
 
-          yes | sdkmanager --licenses || true
-
-      - name: Patch Kotlin Errors
+      - name: Patch Known Kotlin Imports
         shell: bash
         run: |
-          set -e
+          set -euo pipefail
 
-          find extracted -type f -name "Components.kt" -print0 |
-          while IFS= read -r -d '' FILE; do
-            sed -i \
-              's/import androidx.compose.animation.core.State/import androidx.compose.runtime.State/' \
-              "$FILE"
-          done
+          find extracted -type f -name Components.kt -exec sed -i \
+            's/import androidx.compose.animation.core.State/import androidx.compose.runtime.State/' {} \;
 
-          find extracted -type f -name "RunnerService.kt" -print0 |
-          while IFS= read -r -d '' FILE; do
-            sed -i \
-              's/import android.os.Process$/import android.os.Process as AndroidProcess/' \
-              "$FILE"
+          find extracted -type f -name RunnerService.kt -exec sed -i \
+            -e 's/^import android.os.Process$/import android.os.Process as AndroidProcess/' \
+            -e 's/Process\.myPid()/AndroidProcess.myPid()/g' \
+            -e 's/Process\.killProcess(/AndroidProcess.killProcess(/g' {} \;
 
-            sed -i \
-              's/Process\.myPid()/AndroidProcess.myPid()/g' \
-              "$FILE"
-
-            sed -i \
-              's/Process\.killProcess(/AndroidProcess.killProcess(/g' \
-              "$FILE"
-          done
-
-          echo "Source patches completed."
-
-      - name: Find Android Project
+      - name: Find Project
         id: project
         shell: bash
         run: |
-          set -e
-
-          PROJECT_DIR=$(find extracted -type f \
-            \( -name "settings.gradle" -o -name "settings.gradle.kts" \) \
-            -printf '%h\n' | head -n 1)
-
-          if [ -z "$PROJECT_DIR" ]; then
-            PROJECT_DIR=$(find extracted -type f \
-              \( -name "gradlew" -o -name "build.gradle" -o -name "build.gradle.kts" \) \
-              -printf '%h\n' | head -n 1)
-          fi
-
-          if [ -z "$PROJECT_DIR" ]; then
-            echo "ERROR: Android Gradle project nahi mila."
+          set -euo pipefail
+          DIR="$(find extracted -type f \( -name settings.gradle -o -name settings.gradle.kts \) -printf '%h\n' | head -n 1)"
+          if [ -z "$DIR" ]; then
+            echo "Gradle project not found"
+            find extracted -maxdepth 5 -type f | head -150
             exit 1
           fi
-
-          echo "Project found: $PROJECT_DIR"
-          echo "dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
+          echo "dir=$DIR" >> "$GITHUB_OUTPUT"
+          echo "Project: $DIR"
 
       - name: Configure Gradle
         working-directory: ${{ steps.project.outputs.dir }}
-        shell: bash
         run: |
+          set -e
           mkdir -p "$HOME/.gradle"
-
-          cat >> "$HOME/.gradle/gradle.properties" <<'EOF'
+          cat > "$HOME/.gradle/gradle.properties" <<'EOF'
           org.gradle.parallel=false
           org.gradle.caching=true
           org.gradle.configuration-cache=false
@@ -125,36 +97,23 @@ jobs:
           kotlin.compiler.execution.strategy=in-process
           android.useAndroidX=true
           EOF
+          chmod +x gradlew
 
-          chmod +x gradlew 2>/dev/null || true
-
-      - name: Build Debug APK
+      - name: Build APK
         working-directory: ${{ steps.project.outputs.dir }}
-        shell: bash
         run: |
-          set -e
-
-          if [ -f "./gradlew" ]; then
-            ./gradlew --no-daemon --max-workers=1 assembleDebug
-          else
-            echo "ERROR: Gradle wrapper missing hai."
-            exit 1
-          fi
+          ./gradlew --no-daemon --max-workers=1 assembleDebug --stacktrace
 
       - name: Collect APK
-        shell: bash
         run: |
           set -e
           mkdir -p final-apk
-
-          find extracted -type f -path "*/build/outputs/apk/*/*.apk" \
+          find extracted -type f -path '*/build/outputs/apk/*/*.apk' \
             -exec cp {} final-apk/ \;
-
-          if [ -z "$(ls -A final-apk)" ]; then
-            echo "ERROR: APK file generate nahi hui."
+          test -n "$(find final-apk -name '*.apk' -print -quit)" || {
+            echo "APK NOT GENERATED"
             exit 1
-          fi
-
+          }
           ls -lh final-apk
 
       - name: Upload APK

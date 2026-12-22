@@ -1,5 +1,5 @@
 
-name: ABIT FF GLORY BOT APK BUILDER
+name: ABIT FF GLORY BOT APK Builder
 
 on:
   workflow_dispatch:
@@ -13,141 +13,133 @@ permissions:
 
 jobs:
   build:
-    name: Build ABIT FF GLORY BOT APK
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    name: Build Android APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
 
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
-      - name: Setup Java 17
+      - name: Setup Java
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
-      - name: Setup Android SDK
-        shell: bash
-        run: |
-          set -e
-          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
-
-          if [ ! -d "$SDK" ]; then
-            SDK="/usr/local/lib/android/sdk"
-          fi
-
-          SDKMANAGER=$(find "$SDK/cmdline-tools" -type f -name sdkmanager 2>/dev/null | head -1)
-
-          if [ -z "$SDKMANAGER" ]; then
-            echo "ERROR: Android sdkmanager not found"
-            find "$SDK" -maxdepth 4 -type f | head -100
-            exit 1
-          fi
-
-          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
-          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
-          echo "$SDK/platform-tools" >> "$GITHUB_PATH"
-          echo "$(dirname "$SDKMANAGER")" >> "$GITHUB_PATH"
-
-          yes | "$SDKMANAGER" --sdk_root="$SDK" --licenses || true
-
-          "$SDKMANAGER" --sdk_root="$SDK" \
-            "platform-tools" \
-            "platforms;android-35" \
-            "build-tools;35.0.0"
-
-      - name: Extract Project ZIP
+      - name: Locate and Extract ZIP
         shell: bash
         run: |
           set -e
           mkdir -p extracted
-          COUNT=0
 
-          while IFS= read -r -d '' FILE; do
-            NAME=$(basename "$FILE" .zip)
-            mkdir -p "extracted/$NAME"
-            unzip -oq "$FILE" -d "extracted/$NAME"
-            COUNT=$((COUNT + 1))
-            echo "Extracted: $FILE"
-          done < <(
-            find . -type f -name '*.zip' \
-              -not -path './.git/*' \
-              -not -path './extracted/*' -print0
-          )
+          ZIP_FILE=$(find . -maxdepth 3 -type f -iname "*.zip" | head -n 1)
 
-          if [ "$COUNT" -eq 0 ]; then
-            echo "ERROR: No ZIP file found"
+          if [ -z "$ZIP_FILE" ]; then
+            echo "ERROR: Repository mein ZIP file nahi mili."
             exit 1
           fi
 
-      - name: Detect Android Project
+          echo "Extracting: $ZIP_FILE"
+          unzip -o "$ZIP_FILE" -d extracted
+
+          echo "ZIP extraction complete."
+          find extracted -maxdepth 3 -type f | head -80
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK Packages
+        run: |
+          sdkmanager --install \
+            "platform-tools" \
+            "platforms;android-35" \
+            "build-tools;35.0.0"
+
+          yes | sdkmanager --licenses || true
+
+      - name: Patch Kotlin Errors
         shell: bash
         run: |
           set -e
-          PROJECT=""
 
-          while IFS= read -r FILE; do
-            DIR=$(dirname "$FILE")
+          find extracted -type f -name "Components.kt" -print0 |
+          while IFS= read -r -d '' FILE; do
+            sed -i \
+              's/import androidx.compose.animation.core.State/import androidx.compose.runtime.State/' \
+              "$FILE"
+          done
 
-            if [ -f "$DIR/app/build.gradle" ] || \
-               [ -f "$DIR/app/build.gradle.kts" ]; then
-              PROJECT="$DIR"
-              break
-            fi
-          done < <(
-            find extracted -type f \
-              \( -name settings.gradle -o -name settings.gradle.kts \)
-          )
+          find extracted -type f -name "RunnerService.kt" -print0 |
+          while IFS= read -r -d '' FILE; do
+            sed -i \
+              's/import android.os.Process$/import android.os.Process as AndroidProcess/' \
+              "$FILE"
 
-          if [ -z "$PROJECT" ]; then
-            echo "ERROR: Android Gradle project not found"
-            find extracted -maxdepth 7 -type f | head -200
+            sed -i \
+              's/Process\.myPid()/AndroidProcess.myPid()/g' \
+              "$FILE"
+
+            sed -i \
+              's/Process\.killProcess(/AndroidProcess.killProcess(/g' \
+              "$FILE"
+          done
+
+          echo "Source patches completed."
+
+      - name: Find Android Project
+        id: project
+        shell: bash
+        run: |
+          set -e
+
+          PROJECT_DIR=$(find extracted -type f \
+            \( -name "settings.gradle" -o -name "settings.gradle.kts" \) \
+            -printf '%h\n' | head -n 1)
+
+          if [ -z "$PROJECT_DIR" ]; then
+            PROJECT_DIR=$(find extracted -type f \
+              \( -name "gradlew" -o -name "build.gradle" -o -name "build.gradle.kts" \) \
+              -printf '%h\n' | head -n 1)
+          fi
+
+          if [ -z "$PROJECT_DIR" ]; then
+            echo "ERROR: Android Gradle project nahi mila."
             exit 1
           fi
 
-          echo "PROJECT_DIR=$PROJECT" >> "$GITHUB_ENV"
-          echo "Detected project: $PROJECT"
+          echo "Project found: $PROJECT_DIR"
+          echo "dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
 
       - name: Configure Gradle
+        working-directory: ${{ steps.project.outputs.dir }}
+        shell: bash
         run: |
           mkdir -p "$HOME/.gradle"
-          cat > "$HOME/.gradle/gradle.properties" <<'EOF'
-          org.gradle.jvmargs=-Xmx3g -Dfile.encoding=UTF-8
+
+          cat >> "$HOME/.gradle/gradle.properties" <<'EOF'
           org.gradle.parallel=false
+          org.gradle.caching=true
+          org.gradle.configuration-cache=false
           org.gradle.workers.max=1
-          org.gradle.caching=false
-          org.gradle.configureondemand=false
           kotlin.compiler.execution.strategy=in-process
+          android.useAndroidX=true
           EOF
 
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '8.9'
-
-      - name: Show Project Configuration
-        run: |
-          cd "$PROJECT_DIR"
-          echo "===== PROJECT CONFIGURATION ====="
-
-          for FILE in build.gradle build.gradle.kts settings.gradle settings.gradle.kts gradle.properties app/build.gradle app/build.gradle.kts; do
-            if [ -f "$FILE" ]; then
-              echo "===== $FILE ====="
-              sed -n '1,240p' "$FILE"
-            fi
-          done
+          chmod +x gradlew 2>/dev/null || true
 
       - name: Build Debug APK
+        working-directory: ${{ steps.project.outputs.dir }}
+        shell: bash
         run: |
-          cd "$PROJECT_DIR"
+          set -e
 
-          gradle assembleDebug \
-            --no-daemon \
-            --no-parallel \
-            --max-workers=1 \
-            --no-configuration-cache \
-            --stacktrace
+          if [ -f "./gradlew" ]; then
+            ./gradlew --no-daemon --max-workers=1 assembleDebug
+          else
+            echo "ERROR: Gradle wrapper missing hai."
+            exit 1
+          fi
 
       - name: Collect APK
         shell: bash
@@ -155,12 +147,11 @@ jobs:
           set -e
           mkdir -p final-apk
 
-          find "$PROJECT_DIR" -type f \
-            -path '*/build/outputs/apk/*/*.apk' \
+          find extracted -type f -path "*/build/outputs/apk/*/*.apk" \
             -exec cp {} final-apk/ \;
 
           if [ -z "$(ls -A final-apk)" ]; then
-            echo "ERROR: APK was not generated"
+            echo "ERROR: APK file generate nahi hui."
             exit 1
           fi
 

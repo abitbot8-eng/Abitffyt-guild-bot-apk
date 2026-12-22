@@ -1,3 +1,4 @@
+
 name: ABIT FF GLORY BOT APK Builder
 
 on:
@@ -26,42 +27,32 @@ jobs:
           java-version: '17'
 
       - name: Extract ZIP
-        shell: bash
         run: |
-          set -euo pipefail
+          set -e
           mkdir -p extracted
           ZIP_FILE="$(find . -maxdepth 3 -type f -iname '*.zip' | head -n 1)"
-          test -n "$ZIP_FILE" || { echo "ZIP NOT FOUND"; exit 1; }
+          test -n "$ZIP_FILE"
           unzip -o "$ZIP_FILE" -d extracted
 
       - name: Configure Android SDK
-        shell: bash
         run: |
-          set -euo pipefail
+          set -e
           SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
-          test -d "$SDK" || { echo "ANDROID SDK NOT FOUND"; exit 1; }
+          test -d "$SDK"
           echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
-          echo "$SDK/cmdline-tools/16.0/bin" >> "$GITHUB_PATH"
           echo "$SDK/platform-tools" >> "$GITHUB_PATH"
 
       - name: Install SDK Packages
-        shell: bash
         run: |
-          set -euo pipefail
+          set -e
           SDKMANAGER="$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager | sort -V | tail -n 1)"
-          test -n "$SDKMANAGER" || { echo "SDKMANAGER NOT FOUND"; exit 1; }
           yes | "$SDKMANAGER" --licenses || true
-          "$SDKMANAGER" --install \
-            "platform-tools" \
-            "platforms;android-35" \
-            "build-tools;35.0.0"
+          "$SDKMANAGER" --install "platform-tools" "platforms;android-35" "build-tools;35.0.0"
 
-      - name: Patch Known Kotlin Imports
-        shell: bash
+      - name: Patch Kotlin Imports
         run: |
-          set -euo pipefail
-
+          set -e
           find extracted -type f -name Components.kt -exec sed -i \
             's/import androidx.compose.animation.core.State/import androidx.compose.runtime.State/' {} \;
 
@@ -72,22 +63,21 @@ jobs:
 
       - name: Find Project
         id: project
-        shell: bash
         run: |
-          set -euo pipefail
+          set -e
           DIR="$(find extracted -type f \( -name settings.gradle -o -name settings.gradle.kts \) -printf '%h\n' | head -n 1)"
-          if [ -z "$DIR" ]; then
-            echo "Gradle project not found"
-            find extracted -maxdepth 5 -type f | head -150
-            exit 1
-          fi
+          test -n "$DIR"
           echo "dir=$DIR" >> "$GITHUB_OUTPUT"
           echo "Project: $DIR"
+
+      - name: Install Gradle 8.9
+        uses: gradle/gradle-build-action@v3
+        with:
+          gradle-version: '8.9'
 
       - name: Configure Gradle
         working-directory: ${{ steps.project.outputs.dir }}
         run: |
-          set -e
           mkdir -p "$HOME/.gradle"
           cat > "$HOME/.gradle/gradle.properties" <<'EOF'
           org.gradle.parallel=false
@@ -97,23 +87,18 @@ jobs:
           kotlin.compiler.execution.strategy=in-process
           android.useAndroidX=true
           EOF
-          chmod +x gradlew
 
       - name: Build APK
         working-directory: ${{ steps.project.outputs.dir }}
         run: |
-          ./gradlew --no-daemon --max-workers=1 assembleDebug --stacktrace
+          gradle --no-daemon --max-workers=1 assembleDebug --stacktrace
 
       - name: Collect APK
         run: |
           set -e
           mkdir -p final-apk
-          find extracted -type f -path '*/build/outputs/apk/*/*.apk' \
-            -exec cp {} final-apk/ \;
-          test -n "$(find final-apk -name '*.apk' -print -quit)" || {
-            echo "APK NOT GENERATED"
-            exit 1
-          }
+          find extracted -type f -path '*/build/outputs/apk/*/*.apk' -exec cp {} final-apk/ \;
+          test -n "$(find final-apk -name '*.apk' -print -quit)"
           ls -lh final-apk
 
       - name: Upload APK

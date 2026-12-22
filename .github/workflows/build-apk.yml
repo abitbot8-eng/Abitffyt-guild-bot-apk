@@ -14,7 +14,7 @@ permissions:
 jobs:
   build:
     name: Extract and Build APK
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
 
     steps:
@@ -28,41 +28,57 @@ jobs:
           java-version: '17'
 
       - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
+        run: |
+          echo "ANDROID_HOME=/usr/local/lib/android/sdk" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=/usr/local/lib/android/sdk" >> "$GITHUB_ENV"
+          echo "/usr/local/lib/android/sdk/platform-tools" >> "$GITHUB_PATH"
+          echo "/usr/local/lib/android/sdk/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
 
       - name: Install Android Components
         run: |
-          yes | sdkmanager --licenses || true
-          sdkmanager "platform-tools" "platforms;android-35" "build-tools;35.0.0"
+          SDK="/usr/local/lib/android/sdk"
+          SDKMANAGER="$SDK/cmdline-tools/latest/bin/sdkmanager"
+
+          if [ ! -f "$SDKMANAGER" ]; then
+            SDKMANAGER=$(find "$SDK/cmdline-tools" -type f -name sdkmanager | head -n 1)
+          fi
+
+          test -x "$SDKMANAGER" || {
+            echo "ERROR: sdkmanager not found"
+            exit 1
+          }
+
+          yes | "$SDKMANAGER" --licenses || true
+
+          "$SDKMANAGER" \
+            "platform-tools" \
+            "platforms;android-35" \
+            "build-tools;35.0.0"
 
       - name: Extract ZIP Files
-        shell: bash
         run: |
-          set -e
           mkdir -p extracted
           COUNT=0
 
           while IFS= read -r -d '' FILE; do
             NAME=$(basename "$FILE" .zip)
             mkdir -p "extracted/$NAME"
-            echo "Extracting $FILE"
             unzip -oq "$FILE" -d "extracted/$NAME"
-            COUNT=$((COUNT+1))
-          done < <(find . -type f -name '*.zip' \
-            -not -path './.git/*' \
-            -not -path './extracted/*' -print0)
+            COUNT=$((COUNT + 1))
+            echo "Extracted: $FILE"
+          done < <(
+            find . -type f -name '*.zip' \
+              -not -path './.git/*' \
+              -not -path './extracted/*' -print0
+          )
 
           if [ "$COUNT" -eq 0 ]; then
-            echo "No ZIP file found"
+            echo "ERROR: No ZIP file found"
             exit 1
           fi
 
-          echo "Extracted $COUNT ZIP files"
-
       - name: Detect Android Project
-        shell: bash
         run: |
-          set -e
           PROJECT=""
 
           while IFS= read -r FILE; do
@@ -73,61 +89,56 @@ jobs:
               PROJECT="$DIR"
               break
             fi
-          done < <(find extracted -type f \
-            \( -name settings.gradle -o -name settings.gradle.kts \))
+          done < <(
+            find extracted -type f \
+              \( -name settings.gradle -o -name settings.gradle.kts \)
+          )
 
           if [ -z "$PROJECT" ]; then
-            echo "Android Gradle project not found"
-            find extracted -maxdepth 7 -type f | head -250
+            echo "ERROR: Android Gradle project not found in ZIP"
+            find extracted -maxdepth 5 -type f | head -200
             exit 1
           fi
 
           echo "PROJECT_DIR=$PROJECT" >> "$GITHUB_ENV"
-          echo "Found project: $PROJECT"
+          echo "Android project found: $PROJECT"
 
-      - name: Setup Compatible Gradle
+      - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
 
       - name: Build Debug APK
-        shell: bash
         run: |
-          set -e
           cd "$PROJECT_DIR"
 
-          echo "Project: $PROJECT_DIR"
+          echo "Building project: $PROJECT_DIR"
           gradle --version
 
-          if [ -f gradle/wrapper/gradle-wrapper.properties ]; then
-            chmod +x gradlew
-            ./gradlew assembleDebug --no-daemon --stacktrace
-          else
-            gradle assembleDebug --no-daemon --stacktrace
-          fi
+          gradle assembleDebug \
+            --no-daemon \
+            --max-workers=2 \
+            --stacktrace
 
-      - name: Find Generated APK
-        shell: bash
+      - name: Collect APK
         run: |
-          set -e
-          APK=$(find "$PROJECT_DIR" -type f \
-            -path '*/build/outputs/apk/*/*.apk' \
-            ! -name '*unaligned*' | head -1)
+          mkdir -p final-apk
 
-          if [ -z "$APK" ]; then
-            echo "APK not generated"
+          find "$PROJECT_DIR" -type f \
+            -path '*/build/outputs/apk/*/*.apk' \
+            -exec cp {} final-apk/ \;
+
+          if [ -z "$(ls -A final-apk)" ]; then
+            echo "ERROR: APK was not generated"
             exit 1
           fi
 
-          mkdir -p final-apk
-          cp "$APK" final-apk/ABIT-FF-GLORY-BOT.apk
-          echo "APK successfully generated"
+          ls -lh final-apk
 
-      - name: Upload Final APK
+      - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: ABIT-FF-GLORY-BOT-APK
-          path: final-apk/ABIT-FF-GLORY-BOT.apk
+          path: final-apk/*.apk
           if-no-files-found: error
-          retention-days: 7
           
